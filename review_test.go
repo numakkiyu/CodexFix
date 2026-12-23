@@ -165,3 +165,61 @@ func TestServiceDiagnostics(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+func TestSearchPartialAndStreamingCalls(t *testing.T) {
+	b := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"type":"response.output_item.done","output_index":0,"item":{"id":"ws_1","type":"web_search_call","status":"completed","action":{"type":"open_page","url":"https://developers.openai.com/api/docs/guides/pdf-files","sources":[{"url":"https://developers.openai.com/api/docs/guides/images-vision"}]}}}
+
+`)
+		fmt.Fprint(w, `data: {"type":"response.completed","response":{"model":"gpt-6.2-sol","status":"completed","usage":{"input_tokens":300,"output_tokens":50,"input_tokens_details":{"cached_tokens":100}},"output":[{"id":"ws_1","type":"web_search_call","status":"completed","action":{"type":"open_page","url":"https://upstream/masked"}},{"id":"m_1","type":"message","content":[{"type":"output_text","text":"PDF and vision docs retrieved","annotations":[{"type":"url_citation","url":"https://upstream/masked"}]}]}]}}
+
+`)
+	})
+	b.policy.Search = "bridge"
+	q := `{"model":"gpt-6.2-sol","commands":{"open":[{"ref_id":"https://developers.openai.com/api/docs/guides/pdf-files"},{"ref_id":"https://developers.openai.com/api/docs/guides/tools-web-search"}],"search_query":[{"q":"OpenAI PDF guide"}]}}`
+	w := invoke(b, "/v1/alpha/search", q)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "PDF and vision docs retrieved") || !strings.Contains(w.Body.String(), "https://developers.openai.com/api/docs/guides/pdf-files") || !strings.Contains(w.Body.String(), "https://developers.openai.com/api/docs/guides/images-vision") || !strings.Contains(w.Body.String(), "partial") && !strings.Contains(w.Body.String(), "redirected") {
+		t.Fatal("partial search failed", w.Code, w.Body.String())
+	}
+}
+func TestSearchRejectsUnsearchedAndPassesUpstreamErrors(t *testing.T) {
+	b := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Contains(body, []byte("UPSTREAM_429")) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "9")
+			w.WriteHeader(429)
+			io.WriteString(w, `{"error":{"type":"rate_limit_error","message":"slow down"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"type":"response.completed","response":{"model":"gpt-6.2-sol","status":"completed","output":[{"id":"m_1","type":"message","content":[{"type":"output_text","text":"guessed without search","annotations":[{"type":"url_citation","url":"https://example.org/"}]}]}]}}
+
+`)
+	})
+	b.policy.Search = "bridge"
+	if w := invoke(b, "/v1/alpha/search", `{"model":"gpt-6.2-sol","commands":{"search_query":[{"q":"no search"}]}}`); w.Code != 502 {
+		t.Fatal("accepted unsearched answer", w.Code, w.Body.String())
+	}
+	w := invoke(b, "/v1/alpha/search", `{"model":"gpt-6.2-sol","commands":{"search_query":[{"q":"UPSTREAM_429"}]}}`)
+	if w.Code != 429 || w.Header().Get("Retry-After") != "9" || !strings.Contains(w.Body.String(), "rate_limit_error") {
+		t.Fatal("upstream error not passed through", w.Code, w.Body.String())
+	}
+}
+func TestOversizedResponseNotCountedAsFailure(t *testing.T) {
+	huge := strings.Repeat("A", maxCapture+1024)
+	b := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"%s\"}\n\n", huge)
+	})
+	w := invoke(b, "/v1/responses", `{"model":"gpt-6.3-astra","input":[]}`)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), huge) {
+		t.Fatal("oversized stream truncated")
+	}
+	e := b.metrics.History[len(b.metrics.History)-1]
+	if e.State != "ok" || b.metrics.Totals["main"].Failed != 0 || e.Alert == "" {
+		t.Fatal("oversized response marked failed", e, b.metrics.Totals["main"])
+	}
+}

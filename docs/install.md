@@ -142,4 +142,18 @@ base_url = "http://127.0.0.1:17861/v1"
 sudo sh ./install-macos.sh --uninstall
 ```
 
-升级前保留旧版安装包。先卸载旧服务。Windows 脚本遇到不同版本的已安装 EXE 会停止，核对路径后由管理员把旧 EXE 移至私有备份目录，再从新版目录安装。Mac 用新版安装脚本重新注册。核对服务、健康检查和新版本后再决定是否切回代理
+升级前保留旧版安装包。已安装系统服务时，解压新版后在管理员终端直接执行升级脚本（会自动备份旧程序并在失败时回滚）
+
+**Windows 管理员 PowerShell**
+
+```powershell
+.\install-windows.ps1 -Upgrade
+```
+
+**macOS 终端**
+
+```sh
+sudo sh ./install-macos.sh --upgrade
+```
+
+核对服务状态、[健康检查](http://127.0.0.1:17861/healthz)和后台新版本号即可

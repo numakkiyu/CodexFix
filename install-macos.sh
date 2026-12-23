@@ -13,6 +13,22 @@ if [ "${1:-}" = "--uninstall" ]; then
   echo "Service removed. Binary and settings retained."
   exit 0
 fi
+if [ "${1:-}" = "--upgrade" ]; then
+  [ -f "$plist" ] || { echo "Daemon is not installed" >&2; exit 1; }
+  [ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$plist")" = "$bin" ] || exit 1
+  [ ! -L "$dir" ] && [ ! -L "$bin" ] || exit 1
+  [ "$(stat -f '%u' "$dir")" = 0 ] || exit 1
+  src="$(cd "$(dirname "$0")" && pwd)/CodexFix"
+  launchctl bootout "system/$name" || true
+  if [ -f "$bin" ]; then cp -p "$bin" "$bin.bak"; fi
+  install -o root -g wheel -m 755 "$src" "$bin"
+  if ! launchctl bootstrap system "$plist"; then
+    if [ -f "$bin.bak" ]; then mv "$bin.bak" "$bin"; launchctl bootstrap system "$plist" || true; fi
+    exit 1
+  fi
+  echo "CodexFix upgraded. Codex configuration is unchanged."
+  exit 0
+fi
 [ ! -e "$plist" ] && [ ! -L "$plist" ] || { echo "Daemon already exists" >&2; exit 1; }
 [ ! -L "$dir" ] && [ ! -L "$bin" ] || exit 1
 if [ -e "$dir" ]; then [ "$(stat -f '%u' "$dir")" = 0 ] || exit 1; fi

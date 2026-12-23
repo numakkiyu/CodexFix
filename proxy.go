@@ -304,11 +304,16 @@ func (b *Bridge) relay(w http.ResponseWriter, res *http.Response, e *Event, canc
 	}
 	if sse {
 		stream.finish()
-		if !stream.success() {
+		if stream.bad && !stream.failed {
+			e.Alert = "大响应体跳过统计"
+		} else if !stream.success() {
 			e.State = "SSE failed or incomplete"
 			return
+		} else {
+			b.metrics.usage(e, stream.final)
 		}
-		b.metrics.usage(e, stream.final)
+	} else if buf.full {
+		e.Alert = "大响应体跳过统计"
 	} else {
 		x := gjson.ParseBytes(buf.bytes())
 		if x.Get("error").IsObject() || x.Get("status").String() == "failed" || x.Get("status").String() == "incomplete" {

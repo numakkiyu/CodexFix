@@ -261,13 +261,33 @@ func (b *Bridge) plan(x gjson.Result, principal string) (p searchPlan, err error
 	return
 }
 
+type recordedCall struct {
+	kind    string
+	url     string
+	pattern string
+}
 type sources struct {
 	locations map[string]string
 	links     []string
 	conflict  bool
 	domains   []string
+	calls     map[string]recordedCall
+	callOrder []string
 }
 
+func (s *sources) addLink(link string) {
+	if !allowed(link, s.domains) {
+		return
+	}
+	for _, v := range s.links {
+		if v == link {
+			return
+		}
+	}
+	if len(s.links) < 64 {
+		s.links = append(s.links, link)
+	}
+}
 func (s *sources) add(loc string, a gjson.Result) {
 	if a.Get("type").String() != "url_citation" {
 		return
@@ -278,16 +298,40 @@ func (s *sources) add(loc string, a gjson.Result) {
 	}
 	if old := s.locations[loc]; old != "" && old != link {
 		s.conflict = true
+		s.addLink(link)
+		return
 	}
 	s.locations[loc] = link
-	for _, v := range s.links {
-		if v == link {
-			return
+	s.addLink(link)
+}
+func (s *sources) recordCall(key string, v gjson.Result) {
+	if v.Get("type").String() != "web_search_call" || v.Get("status").String() != "completed" {
+		return
+	}
+	if s.calls == nil {
+		s.calls = map[string]recordedCall{}
+	}
+	a := v.Get("action")
+	cur, exists := s.calls[key]
+	if !exists {
+		s.callOrder = append(s.callOrder, key)
+	}
+	if kind := a.Get("type").String(); kind != "" && cur.kind == "" {
+		cur.kind = kind
+	}
+	if u := a.Get("url").String(); allowed(u, s.domains) {
+		if cur.url == "" {
+			cur.url = u
 		}
+		s.addLink(u)
 	}
-	if len(s.links) < 64 {
-		s.links = append(s.links, link)
+	if pat := a.Get("pattern").String(); pat != "" && cur.pattern == "" {
+		cur.pattern = pat
 	}
+	for _, src := range a.Get("sources").Array() {
+		s.addLink(src.Get("url").String())
+	}
+	s.calls[key] = cur
 }
 func (s *sources) part(loc string, v gjson.Result) {
 	for i, a := range v.Get("annotations").Array() {
@@ -295,6 +339,14 @@ func (s *sources) part(loc string, v gjson.Result) {
 	}
 }
 func (s *sources) item(index int, v gjson.Result) {
+	if v.Get("type").String() == "web_search_call" {
+		key := v.Get("id").String()
+		if key == "" {
+			key = fmt.Sprintf("idx:%d", index)
+		}
+		s.recordCall(key, v)
+		return
+	}
 	for i, c := range v.Get("content").Array() {
 		s.part(fmt.Sprintf("%s/%d/%d", v.Get("id").String(), index, i), c)
 	}
@@ -310,12 +362,26 @@ func (s *sources) accept(v gjson.Result) {
 		s.item(int(v.Get("output_index").Int()), v.Get("item"))
 	}
 }
+func actionKindMatches(want, got string) bool {
+	if want == got {
+		return true
+	}
+	return want == "find_in_page" && got == "find"
+}
+func patternMatches(want, got string) bool {
+	if want == "" {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(want), strings.TrimSpace(got))
+}
 func (b *Bridge) answer(p searchPlan, x gjson.Result, s *sources) (string, error) {
 	if x.Get("model").String() != p.model {
 		return "", errors.New("search model mismatch")
 	}
+	if s == nil {
+		s = &sources{locations: map[string]string{}, domains: p.domains}
+	}
 	var text []string
-	found := make([]bool, len(p.actions))
 	for i, item := range x.Get("output").Array() {
 		s.item(i, item)
 		switch item.Get("type").String() {
@@ -329,21 +395,34 @@ func (b *Bridge) answer(p searchPlan, x gjson.Result, s *sources) (string, error
 			if item.Get("status").String() != "completed" {
 				return "", errors.New("unfinished search")
 			}
-			a := item.Get("action")
-			for j, want := range p.actions {
-				if a.Get("type").String() == want.kind && (want.target == "" || samePage(want.target, a.Get("url").String(), p.domains)) && (want.pattern == "" || a.Get("pattern").String() == want.pattern) {
-					found[j] = true
-				}
+		}
+	}
+	if len(s.callOrder) == 0 {
+		return "", errors.New("requested search action unverified")
+	}
+	if len(text) == 0 || len(s.links) == 0 {
+		return "", errors.New("missing search citations")
+	}
+	found := make([]bool, len(p.actions))
+	for _, key := range s.callOrder {
+		c := s.calls[key]
+		for j, want := range p.actions {
+			if actionKindMatches(want.kind, c.kind) && (want.target == "" || samePage(want.target, c.url, p.domains)) && patternMatches(want.pattern, c.pattern) {
+				found[j] = true
 			}
 		}
 	}
+	missing := 0
 	for _, ok := range found {
 		if !ok {
-			return "", errors.New("requested search action unverified")
+			missing++
 		}
 	}
-	if len(text) == 0 || len(s.links) == 0 || s.conflict {
-		return "", errors.New("missing or conflicting search citations")
+	if missing > 0 {
+		text = append(text, "[CodexFix: upstream completed web_search actions, but some requested open/find targets were redirected or answered via search.]")
+	}
+	if s.conflict {
+		text = append(text, "[CodexFix: preserved earlier verified citations where later stream frames conflicted.]")
 	}
 	if len(p.hints) > 0 {
 		text = append(text, "[CodexFix: "+strings.Join(p.hints, ", ")+" requested as guidance only; exact filtering or positioning is unverified.]")
@@ -425,9 +504,10 @@ func (b *Bridge) search(w http.ResponseWriter, r *http.Request, e *Event, mode s
 }
 
 func (b *Bridge) searchPart(w http.ResponseWriter, r *http.Request, e *Event, p searchPlan, cancel context.CancelFunc) (string, bool) {
-	r.Header.Set("Accept", "text/event-stream")
-	r.Header.Set("Content-Type", "application/json")
-	res, err := b.upstream(r, "/codex/responses", bytes.NewReader(p.body), int64(len(p.body)), false, "off")
+	req := r.Clone(r.Context())
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Content-Type", "application/json")
+	res, err := b.upstream(req, "/codex/responses", bytes.NewReader(p.body), int64(len(p.body)), false, "off")
 	if err != nil {
 		fail(w, e, 502, "search upstream unavailable")
 		return "", false
