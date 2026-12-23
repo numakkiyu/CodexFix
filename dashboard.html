@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CodexFix · 本地代理</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f9;color:#172437;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}header{background:#122339;color:#fff}header div,main{width:min(1160px,93%);margin:auto}header div,.row{display:flex;align-items:center;gap:14px;flex-wrap:wrap}header div{height:74px}header b{font-size:22px;letter-spacing:-.6px}i{color:#7de6c5;font-style:normal;font:700 22px monospace}.right{margin-left:auto}small,.dim{color:#617085}header small{color:#b3c6dc}main{padding:28px 0 64px}h1{font-size:24px;margin:0}h2{font-size:16px;margin:0 0 14px}.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:22px 0}section,article{background:white;border:1px solid #dee5ee;border-radius:14px;padding:20px;min-width:0}section{margin:16px 0;overflow:auto}strong{display:block;font-size:clamp(19px,2.2vw,30px);letter-spacing:-.8px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}article:first-child{background:#124d49;color:#effffc;border:0}article:first-child small{color:#c2e6e2}input,select,button{font:inherit;border-radius:8px;border:1px solid #d0dae6;padding:8px 12px;background:#fff;color:inherit}button{cursor:pointer;font-weight:600}button:hover{filter:brightness(.94)}.primary{background:#146756;color:white;border:none}select{width:100%;margin:10px 0}label{display:block}table{width:100%;border-collapse:collapse;white-space:nowrap;font-variant-numeric:tabular-nums;text-align:left}td,th{padding:10px;border-bottom:1px solid #edf0f6}th{color:#53657a;background:#f7f9fc;font-size:12px}.warn,#error{color:#aa481e}.ok{color:#107763}#error{white-space:pre-wrap}.tag{color:#146756;background:#dff4ea;font-size:12px;padding:4px 10px;border-radius:6px}#recent{max-height:460px}progress{accent-color:#168671;width:90px;height:7px}#notice{color:#166354}@media(max-width:750px){.grid{grid-template-columns:repeat(2,1fr)}header small{display:none}section,article{padding:14px}}
+.connection{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:14px 18px}.connection code{font-size:14px;color:#146756;overflow-wrap:anywhere}.connection small{flex-basis:100%}button:disabled{opacity:.6}button:focus-visible,select:focus-visible{outline:3px solid #61b4a2}
+#choices{grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr))}summary{cursor:pointer;font-weight:600}details[open] summary{margin-bottom:10px}
+</style>
+<header><div><i>›_</i><b>CodexFix</b><small>Codex ↔ YLS · 本地代理</small><small class="right">127.0.0.1 · API 17861 / 管理 17862</small></div></header>
+<main>
+
+<p id="error" role="alert"></p>
+<div id="view"><div class="row"><h1>运行概览</h1><span class="tag" id="active">正在连接</span><small id="info" class="right"></small></div>
+<div class="grid" id="cards"></div>
+<section class="connection"><b>Codex 接入地址</b><code id="address">http://127.0.0.1:17861/v1</code><button id="copy">复制地址</button><span class="right dim">上游 · code.ylsagi.com/codex</span>
+<small>仅使用 Codex 中的 YLS 专用密钥。保留现有登录和提供商。独立搜索需客户端先发出 /v1/alpha/search，live 模式本身不保证启用。</small></section>
+<section><h2>请求与缓存</h2><table><thead><tr><th>任务</th><th>请求 / 失败</th><th>可计量</th><th>输入 tokens</th><th>缓存读取</th><th>命中率</th><th>零命中 / 异常</th></tr></thead><tbody id="stats"></tbody></table><p class="dim">自本次启动起，按可计量输入加权。未返回缓存计数的请求不参与命中率统计。</p></section>
+<section><details><summary>高级设置 · <span id="policyLabel">原生优先</span></summary><div class="grid" id="choices"></div><div class="row"><button class="primary" id="save">保存策略</button><button id="check">下次请求复查</button><span id="notice" role="status"></span></div><p class="dim">默认优先直通。YLS 缺少独立搜索时，使用当前模型的 web_search。复查会等到下一次真实请求。</p></details></section>
+<section id="recent"><div class="row"><h2>最近请求</h2><label class="right"><input id="alerts" type="checkbox"> 只看异常</label></div><table><thead><tr><th>时间</th><th>请求路径 / 路由</th><th>模型</th><th>HTTP</th><th>耗时</th><th>缓存 / 输入</th><th>间隔</th><th>诊断</th></tr></thead><tbody id="events"></tbody></table></section>
+<small>只保留最近 100 条脱敏记录。缓存键回显变化和短间隔下降均为观察信号，不能据此断定账号轮换。</small>
+</div></main>
+<script>
+const $=id=>document.getElementById(id),fmt=n=>n.toLocaleString('zh-CN'),pct=t=>t.Input?(100*t.Cached/t.Input).toFixed(2)+'%':'—'
+let timer,loaded=false,latest
+const tasks={main:'主会话',title:'标题',memory:'记忆',search:'搜索',video:'视频',compact:'压缩',models:'模型',other:'其他接口'}
+const controls=[['Search','独立搜索','search'],['Auxiliary','辅助 Luna','luna']]
+function el(parent,tag,str,cls){let n=document.createElement(tag);n.textContent=str??'';n.className=cls||'';parent.append(n);return n}
+for(let [name,title,k] of controls){
+ let l=el($('choices'),'label',title),sel=el(l,'select');sel.id=name
+ for(let [a,v] of [['自动','auto'],['只用原生','native'],['强制补偿','bridge']])el(sel,'option',a).value=v
+ el(l,'small').id=k
+}
+let box=el($('choices'),'label','标题任务缓存');el(box,'br');let cb=el(box,'input');cb.type='checkbox';box.append(' 启用独立键');el(box,'br');el(box,'small','仅识别的标题请求，保留已有键')
+let strict=el(box,'input');strict.type='checkbox';el(box,'br');box.append(strict,' 严格保留 30m TTL')
+async function call(path,data){
+ let r=await fetch(path,{method:data?'POST':'GET',headers:{'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined})
+ if(!r.ok)throw Error('请求失败 '+r.status)
+ if(!data)return r.json()
+}
+function historyRows(){if(!latest)return;
+ $('events').replaceChildren()
+ for(let e of [...(latest.history||[])].reverse()){
+ let bad=e.State!='ok'||e.Alert
+ if($('alerts').checked&&!bad)continue
+ let row=el($('events'),'tr')
+ for(let v of [e.Time.slice(11,19),(e.Path||tasks[e.Kind])+' · '+e.Route,e.Model+(e.Reported&&e.Model!==e.Reported?' → '+e.Reported:''),e.Code,e.Millis+' ms',e.Measured?fmt(e.Cached)+' / '+fmt(e.Input):'—',e.Gap?e.Gap+' s':'—'])el(row,'td',v)
+ el(row,'td',[e.State=='ok'?'完成':e.State,e.Alert,e.Compact?'V2':'',e.KeyChanged?'键回显变化':''].filter(Boolean).join(' · '),bad?'warn':'ok')
+ }
+ if(!$('events').children.length)el(el($('events'),'tr'),'td','暂无记录','dim').colSpan=8
+}
+async function refresh(){
+ clearTimeout(timer);
+ try{
+ let d=await call('/status');
+ latest=d;$('error').textContent='';
+ $('active').textContent='在线 · '+d.active+' 个进行中';$('info').textContent='v'+d.version+' · Go 堆 '+(d.heap/1048576).toFixed(1)+' MB · '+new Date().toLocaleTimeString()
+ $('stats').replaceChildren();$('cards').replaceChildren()
+ let sum=0,failed=0
+ for(let [k,t] of Object.entries(d.totals)){
+ sum+=t.Requests;failed+=t.Failed;let row=el($('stats'),'tr')
+ for(let v of [tasks[k],t.Requests+' / '+t.Failed,t.Measured,fmt(t.Input),fmt(t.Cached),pct(t),t.Zero+' / '+t.Drops])el(row,'td',v)
+ }
+ let t=d.totals.main||{}
+ for(let [a,v,c] of [['主会话命中率',pct(t),'按输入量加权'],['累计请求',fmt(sum),'含辅助任务'],['未成功',failed,'含中断及未确认终态'],['主会话异常',t.Drops||0,'后续归零或下降超过 20 个百分点']]){
+ let card=el($('cards'),'article');el(card,'small',a);el(card,'strong',v);el(card,'small',c)
+ }
+ for(let [n,,k] of controls){if(!loaded)$(n).value=d.policy[n];$(k).textContent=d.states[k]||'尚无自动检测结果'}
+ $('policyLabel').textContent=controls.every(([n])=>d.policy[n]==='auto')?'原生优先':'自定义策略'
+ if(!loaded){cb.checked=d.policy.TitleCache;strict.checked=d.policy.StrictTTL}loaded=true;historyRows()
+ }catch(e){$('error').textContent=e.message;$('active').textContent='连接异常'}
+ timer=setTimeout(refresh,4000)
+}
+$('alerts').onchange=historyRows
+$('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('address').textContent);$('copy').textContent='已复制'}catch{window.getSelection().selectAllChildren($('address'));$('copy').textContent='请手动复制'}setTimeout(()=>$('copy').textContent='复制地址',2000)}
+async function write(path,data){try{await call(path,data);$('notice').textContent='已更新，现有请求保持原策略';refresh()}catch(e){$('error').textContent=e.message}}
+$('save').onclick=()=>write('/settings',{Search:$('Search').value,Auxiliary:$('Auxiliary').value,TitleCache:cb.checked,StrictTTL:strict.checked})
+$('check').onclick=()=>write('/recheck',{})
+if(location.protocol==='file:'){
+ $('error').textContent='这是本地页面文件。运行 CodexFix 后，请打开管理地址查看实时数据。 '
+ let link=el($('error'),'a','打开本机后台');link.href='http://127.0.0.1:17862/'
+ $('active').textContent='离线预览';$('save').disabled=true;$('check').disabled=true
+}else refresh()
+</script></html>
